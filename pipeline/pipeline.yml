@@ -1,0 +1,216 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Cross-Region CodePipeline deploying EC2 via CloudFormation
+
+Parameters:
+  GitHubOwner:
+    Type: String
+  GitHubRepo:
+    Type: String
+  GitHubBranch:
+    Type: String
+    Default: main
+  GitHubToken:
+    Type: String
+    NoEcho: true
+  KeyName:
+    Type: String
+    Description: EC2 KeyPair name (must exist in us-west-2 and us-west-1)
+
+Resources:
+
+  #############################################
+  # IAM ROLE FOR CODEPIPELINE
+  #############################################
+  CodePipelineServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: CodePipelineServiceRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CodePipelinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: "*"
+                Resource: "*"
+
+  #############################################
+  # IAM ROLE FOR CODEBUILD
+  #############################################
+  CodeBuildServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: CodeBuildServiceRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CodeBuildPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: "*"
+                Resource: "*"
+
+  #############################################
+  # IAM ROLE FOR CLOUDFORMATION EXECUTION
+  #############################################
+  CloudFormationDeploymentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: CloudFormationDeploymentRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CloudFormationDeploymentPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: "*"   # Restrict in production (e.g., ec2, s3, iam:PassRole)
+                Resource: "*"
+
+  #############################################
+  # CODEBUILD PROJECT
+  #############################################
+  CodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: CrossRegionBuild
+      ServiceRole: !GetAtt CodeBuildServiceRole.Arn
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        Type: LINUX_CONTAINER
+      Source:
+        Type: CODEPIPELINE
+
+  #############################################
+  # CODEPIPELINE
+  #############################################
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: CrossRegionPipeline
+      RoleArn: !GetAtt CodePipelineServiceRole.Arn
+
+      ArtifactStores:
+        - Region: us-west-2
+          ArtifactStore:
+            Type: S3
+            Location: pipeline-artifacts-west2   # Must be globally unique and exist
+
+        - Region: us-west-1
+          ArtifactStore:
+            Type: S3
+            Location: pipeline-artifacts-west1   # Must be globally unique and exist
+
+      Stages:
+
+        #########################################
+        # SOURCE STAGE
+        #########################################
+        - Name: Source
+          Actions:
+            - Name: SourceAction
+              ActionTypeId:
+                Category: Source
+                Owner: ThirdParty
+                Provider: GitHub
+                Version: 1
+              OutputArtifacts:
+                - Name: SourceOutput
+              Configuration:
+                Owner: !Ref GitHubOwner
+                Repo: !Ref GitHubRepo
+                Branch: !Ref GitHubBranch
+                OAuthToken: !Ref GitHubToken
+
+        #########################################
+        # BUILD STAGE
+        #########################################
+        - Name: Build
+          Actions:
+            - Name: BuildAction
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: 1
+              InputArtifacts:
+                - Name: SourceOutput
+              OutputArtifacts:
+                - Name: BuildOutput
+              Configuration:
+                ProjectName: !Ref CodeBuildProject
+
+        #########################################
+        # DEPLOY DEV (us-west-2)
+        #########################################
+        - Name: DeployDev
+          Actions:
+            - Name: CFNDeployDEV
+              Region: us-west-2
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: 1
+              InputArtifacts:
+                - Name: BuildOutput
+              Configuration:
+                RoleArn: !GetAtt CloudFormationDeploymentRole.Arn
+                ActionMode: CREATE_UPDATE
+                StackName: DevStack
+                TemplatePath: BuildOutput::infrastructure/ec2-stack.yaml
+                Capabilities: CAPABILITY_NAMED_IAM
+                ParameterOverrides: !Sub |
+                  {
+                    "KeyName": "${KeyName}"
+                  }
+
+        #########################################
+        # DEPLOY PROD (us-west-1)
+        #########################################
+        - Name: DeployProd
+          Actions:
+            - Name: CFNDeployPROD
+              Region: us-west-1
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: 1
+              InputArtifacts:
+                - Name: BuildOutput
+              Configuration:
+                RoleArn: !GetAtt CloudFormationDeploymentRole.Arn
+                ActionMode: CREATE_UPDATE
+                StackName: ProdStack
+                TemplatePath: BuildOutput::infrastructure/ec2-stack.yaml
+                Capabilities: CAPABILITY_NAMED_IAM
+                ParameterOverrides: !Sub |
+                  {
+                    "KeyName": "${KeyName}"
+                  }
+
+
